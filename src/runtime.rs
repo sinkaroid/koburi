@@ -23,40 +23,32 @@ pub struct SocketResolution {
 }
 
 #[cfg(unix)]
+fn try_env_socket(
+    env_key: &str,
+    label: &str,
+    runtime: Runtime,
+    out: &mut Vec<SocketResolution>,
+) -> bool {
+    let Some(path_str) = env::var_os(env_key) else {
+        return false;
+    };
+    let path = PathBuf::from(path_str);
+    if let Err(e) = probe(&path) {
+        eprintln!("koburi: {label} socket {} is unreachable: {e}", path.display());
+    } else {
+        out.push(SocketResolution { runtime, path });
+    }
+    true
+}
+
+#[cfg(unix)]
 pub fn resolve() -> io::Result<Vec<SocketResolution>> {
     let mut resolutions = Vec::new();
 
     let mut resolved_any_env = false;
-
-    if let Some(path_str) = env::var_os("SOCKET_DOCKER") {
-        resolved_any_env = true;
-        let path = PathBuf::from(path_str);
-        if let Err(e) = probe(&path) {
-            eprintln!("koburi: docker socket {} is unreachable: {e}", path.display());
-        } else {
-            resolutions.push(SocketResolution { runtime: Runtime::Docker, path });
-        }
-    }
-
-    if let Some(path_str) = env::var_os("SOCKET_PODMAN") {
-        resolved_any_env = true;
-        let path = PathBuf::from(path_str);
-        if let Err(e) = probe(&path) {
-            eprintln!("koburi: podman socket {} is unreachable: {e}", path.display());
-        } else {
-            resolutions.push(SocketResolution { runtime: Runtime::Podman, path });
-        }
-    }
-
-    if let Some(path_str) = env::var_os("SOCKET_PM2") {
-        resolved_any_env = true;
-        let path = PathBuf::from(path_str);
-        if let Err(e) = probe(&path) {
-            eprintln!("koburi: pm2 socket {} is unreachable: {e}", path.display());
-        } else {
-            resolutions.push(SocketResolution { runtime: Runtime::Pm2, path });
-        }
-    }
+    resolved_any_env |= try_env_socket("SOCKET_DOCKER", "docker", Runtime::Docker, &mut resolutions);
+    resolved_any_env |= try_env_socket("SOCKET_PODMAN", "podman", Runtime::Podman, &mut resolutions);
+    resolved_any_env |= try_env_socket("SOCKET_PM2", "pm2", Runtime::Pm2, &mut resolutions);
 
     if resolved_any_env {
         if resolutions.is_empty() {

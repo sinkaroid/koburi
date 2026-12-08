@@ -21,16 +21,27 @@ pub struct Snapshot {
     pub pids: u64,
 }
 
+fn span_f64(body: &[u8], span: json::Span) -> Option<f64> {
+    json::span_bytes(body, span).and_then(json::parse_f64)
+}
+
+fn span_u64(body: &[u8], span: json::Span) -> Option<u64> {
+    span_f64(body, span).map(|v| v as u64)
+}
+
+fn extract_error_msg(body: &[u8], obj: json::Span) -> Option<String> {
+    let msg_span =
+        json::object_get(body, obj, "message").or_else(|| json::object_get(body, obj, "error"))?;
+    let bytes = json::span_bytes(body, msg_span)?;
+    json::unquote(bytes).ok()
+}
+
 pub fn parse_container_list(body: &[u8]) -> io::Result<Vec<(String, String, String)>> {
     let root = match json::classify(body, 0) {
         Some(s) if s.kind == json::Kind::Array => s,
         Some(s) if s.kind == json::Kind::Object => {
-            if let Some(msg_span) =
-                json::object_get(body, s, "message").or_else(|| json::object_get(body, s, "error"))
-            {
-                if let Ok(msg) = json::unquote(&body[msg_span.start..msg_span.end]) {
-                    return Err(io::Error::new(io::ErrorKind::Other, msg));
-                }
+            if let Some(msg) = extract_error_msg(body, s) {
+                return Err(io::Error::other(msg));
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -70,7 +81,7 @@ pub fn parse_container_list(body: &[u8]) -> io::Result<Vec<(String, String, Stri
                     json::as_str(body, s).map(|t| t.trim_start_matches('/').to_owned())
                 }
             })
-            .unwrap_or_else(|| id[..12.min(id.len())].to_owned());
+            .unwrap_or_else(|| id.chars().take(12).collect());
         let status = json::object_get(body, item, "Status")
             .and_then(|s| json::as_str(body, s))
             .map(str::to_owned)
@@ -94,12 +105,8 @@ pub fn compute(body: &[u8]) -> io::Result<Snapshot> {
         }
     };
 
-    if let Some(msg_span) =
-        json::object_get(body, root, "message").or_else(|| json::object_get(body, root, "error"))
-    {
-        if let Ok(msg) = json::unquote(&body[msg_span.start..msg_span.end]) {
-            return Err(io::Error::new(io::ErrorKind::Other, msg));
-        }
+    if let Some(msg) = extract_error_msg(body, root) {
+        return Err(io::Error::other(msg));
     }
 
     // CPU%
@@ -119,7 +126,7 @@ pub fn compute(body: &[u8]) -> io::Result<Snapshot> {
     // PIDs
     let pids = json::object_get(body, root, "pids_stats")
         .and_then(|p| json::object_get(body, p, "current"))
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
+        .and_then(|s| span_u64(body, s))
         .unwrap_or(0);
 
     // Networks & BlockIO
@@ -153,21 +160,20 @@ fn compute_cpu(
 
     let cpu_total = json::object_get(body, cpu, "cpu_usage")
         .and_then(|u| json::object_get(body, u, "total_usage"))
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
+        .and_then(|s| span_f64(body, s))
         .unwrap_or(0.0);
     let pre_cpu_total = json::object_get(body, precpu, "cpu_usage")
         .and_then(|u| json::object_get(body, u, "total_usage"))
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
+        .and_then(|s| span_f64(body, s))
         .unwrap_or(0.0);
     let sys_total = json::object_get(body, cpu, "system_cpu_usage")
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
+        .and_then(|s| span_f64(body, s))
         .unwrap_or(0.0);
     let pre_sys_total = json::object_get(body, precpu, "system_cpu_usage")
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
+        .and_then(|s| span_f64(body, s))
         .unwrap_or(0.0);
     let num_cpus = json::object_get(body, cpu, "online_cpus")
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
-        .map(|v| v as u64)
+        .and_then(|s| span_u64(body, s))
         .unwrap_or(1);
 
     let cpu_delta = cpu_total - pre_cpu_total;
@@ -183,14 +189,11 @@ fn compute_cpu(
 pub fn get_system_mem() -> u64 {
     if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
         for line in content.lines() {
-            if line.starts_with("MemTotal:") {
-                let mut parts = line.split_whitespace();
-                let _ = parts.next();
-                if let Some(kb_str) = parts.next() {
-                    if let Ok(kb) = kb_str.parse::<u64>() {
-                        return kb * 1024;
-                    }
-                }
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return kb * 1024;
             }
         }
     }
@@ -200,12 +203,12 @@ pub fn get_system_mem() -> u64 {
 fn compute_memory(body: &[u8], memory: Option<json::Span>) -> (u64, u64) {
     let Some(mem) = memory else { return (0, 0) };
     let raw_usage = json::object_get(body, mem, "usage")
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
-        .unwrap_or(0.0) as u64;
+        .and_then(|s| span_u64(body, s))
+        .unwrap_or(0);
     // `limit` may be missing on some kernels; fallback to 0.
     let mut limit = json::object_get(body, mem, "limit")
-        .and_then(|s| json::parse_f64(&body[s.start..s.end]))
-        .unwrap_or(0.0) as u64;
+        .and_then(|s| span_u64(body, s))
+        .unwrap_or(0);
 
     let host_mem = get_system_mem();
     if host_mem > 0 && (limit == 0 || limit > host_mem) {
@@ -219,14 +222,10 @@ fn compute_memory(body: &[u8], memory: Option<json::Span>) -> (u64, u64) {
             json::object_get(body, s, "cache")
                 .or_else(|| json::object_get(body, s, "inactive_file"))
         })
-        .and_then(|span| json::parse_f64(&body[span.start..span.end]))
-        .unwrap_or(0.0) as u64;
+        .and_then(|span| span_u64(body, span))
+        .unwrap_or(0);
 
-    let usage = if raw_usage > cache {
-        raw_usage - cache
-    } else {
-        raw_usage
-    };
+    let usage = raw_usage.saturating_sub(cache);
     (usage, limit)
 }
 
@@ -239,52 +238,17 @@ fn sum_networks(body: &[u8], root: json::Span) -> (u64, u64) {
     if networks.kind != json::Kind::Object {
         return (0, 0);
     }
-    // iterate over entries of the networks object
-    let body_inner = &body[networks.start + 1..networks.end - 1];
-    let mut i = 0;
-    while let Some(start) = json_skip_ws(body_inner, i) {
-        let Some(k) = json::classify(body_inner, start) else {
-            break;
-        };
-        if k.kind != json::Kind::String {
-            break;
-        }
-        i = k.end;
-        let Some(colon) = json_skip_ws(body_inner, i) else {
-            break;
-        };
-        if body_inner.get(colon) != Some(&b':') {
-            break;
-        }
-        let Some(vstart) = json_skip_ws(body_inner, colon + 1) else {
-            break;
-        };
-        let Some(v) = json::classify(body_inner, vstart) else {
-            break;
-        };
+    json::object_iter(body, networks, |_key, v| {
         if v.kind == json::Kind::Object {
-            let abs = json::Span {
-                start: networks.start + 1 + v.start,
-                end: networks.start + 1 + v.end,
-                kind: json::Kind::Object,
-            };
-            if let Some(r) = json::object_get(body, abs, "rx_bytes")
-                .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
-            {
+            if let Some(r) = json::object_get(body, v, "rx_bytes").and_then(|s| span_u64(body, s)) {
                 rx = rx.saturating_add(r);
             }
-            if let Some(t) = json::object_get(body, abs, "tx_bytes")
-                .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
-            {
+            if let Some(t) = json::object_get(body, v, "tx_bytes").and_then(|s| span_u64(body, s)) {
                 tx = tx.saturating_add(t);
             }
         }
-        i = v.end;
-        i = json_skip_ws(body_inner, i).unwrap_or(i);
-        if body_inner.get(i) == Some(&b',') {
-            i += 1;
-        }
-    }
+        true
+    });
     (rx, tx)
 }
 
@@ -302,8 +266,7 @@ fn sum_blkio(body: &[u8], root: json::Span) -> (u64, u64) {
     if svc.kind != json::Kind::Array {
         return (0, 0);
     }
-    let abs = svc;
-    json::array_iter(body, abs, |item| {
+    json::array_iter(body, svc, |item| {
         if item.kind != json::Kind::Object {
             return true;
         }
@@ -311,7 +274,7 @@ fn sum_blkio(body: &[u8], root: json::Span) -> (u64, u64) {
             .and_then(|s| json::as_str(body, s))
             .unwrap_or("");
         let val = json::object_get(body, item, "value")
-            .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
+            .and_then(|s| span_u64(body, s))
             .unwrap_or(0);
         match op {
             "Read" | "read" => read = read.saturating_add(val),
@@ -323,16 +286,6 @@ fn sum_blkio(body: &[u8], root: json::Span) -> (u64, u64) {
     (read, write)
 }
 
-fn json_skip_ws(src: &[u8], mut i: usize) -> Option<usize> {
-    while i < src.len() {
-        match src[i] {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            _ => return Some(i),
-        }
-    }
-    None
-}
-
 pub fn append_json(
     out: &mut String,
     id: &str,
@@ -342,7 +295,7 @@ pub fn append_json(
     s: &Snapshot,
 ) {
     use std::fmt::Write;
-    let _ = write!(
+    let Ok(()) = write!(
         out,
         r#"{{"ID":{},"Runtime":"{}","Name":{},"Uptime":{},"CPUPerc":"{:.2}%","MemUsage":"{:.1}MiB / {:.1}MiB","MemPerc":"{:.2}%","NetIO":"{}/{}","BlockIO":"{}/{}","PIDs":{}}}"#,
         json::quote_string(id),
@@ -358,7 +311,9 @@ pub fn append_json(
         human_bytes(s.block_read),
         human_bytes(s.block_write),
         s.pids,
-    );
+    ) else {
+        return;
+    };
 }
 
 fn bytes_to_mib(b: u64) -> f64 {
@@ -390,10 +345,9 @@ fn human_bytes(b: u64) -> String {
 }
 
 pub fn parse_pm2_response(buf: &[u8]) -> io::Result<&[u8]> {
-    if buf.is_empty() {
+    let Some(&version_argc) = buf.first() else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "empty response"));
-    }
-    let version_argc = buf[0];
+    };
     let argc = version_argc & 0x0f;
     if argc < 2 {
         return Err(io::Error::new(
@@ -402,34 +356,19 @@ pub fn parse_pm2_response(buf: &[u8]) -> io::Result<&[u8]> {
         ));
     }
 
-    let mut offset = 1;
-    // Read Arg 0 (payload)
-    if offset + 4 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated payload len",
-        ));
-    }
-    let len0 = u32::from_be_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ]) as usize;
-    offset += 4;
-    if offset + len0 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated payload data",
-        ));
-    }
+    let len_bytes: [u8; 4] = buf
+        .get(1..5)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated payload len"))?;
+    let len0 = u32::from_be_bytes(len_bytes) as usize;
+    let end = 5usize
+        .checked_add(len0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload len overflow"))?;
+    let data = buf
+        .get(5..end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated payload data"))?;
 
-    let data = &buf[offset..offset + len0];
-    if data.starts_with(b"j:") {
-        Ok(&data[2..])
-    } else {
-        Ok(data)
-    }
+    Ok(data.strip_prefix(b"j:").unwrap_or(data))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -461,7 +400,7 @@ pub fn parse_pm2_list(body: &[u8]) -> io::Result<Vec<Pm2Process>> {
         }
 
         let pid = json::object_get(body, item, "pid")
-            .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
+            .and_then(|s| span_u64(body, s))
             .unwrap_or(0);
 
         let name = json::object_get(body, item, "name")
@@ -472,31 +411,31 @@ pub fn parse_pm2_list(body: &[u8]) -> io::Result<Vec<Pm2Process>> {
         let mut status = String::new();
         let mut pm_uptime = 0;
 
-        if let Some(env) = json::object_get(body, item, "pm2_env") {
-            if env.kind == json::Kind::Object {
-                pm_id = json::object_get(body, env, "pm_id")
-                    .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
-                    .unwrap_or(0);
-                status = json::object_get(body, env, "status")
-                    .and_then(|s| json::as_str(body, s).map(str::to_owned))
-                    .unwrap_or_default();
-                pm_uptime = json::object_get(body, env, "pm_uptime")
-                    .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
-                    .unwrap_or(0);
-            }
+        if let Some(env) = json::object_get(body, item, "pm2_env")
+            && env.kind == json::Kind::Object
+        {
+            pm_id = json::object_get(body, env, "pm_id")
+                .and_then(|s| span_u64(body, s))
+                .unwrap_or(0);
+            status = json::object_get(body, env, "status")
+                .and_then(|s| json::as_str(body, s).map(str::to_owned))
+                .unwrap_or_default();
+            pm_uptime = json::object_get(body, env, "pm_uptime")
+                .and_then(|s| span_u64(body, s))
+                .unwrap_or(0);
         }
 
         let mut memory = 0;
         let mut cpu = 0.0;
-        if let Some(monit) = json::object_get(body, item, "monit") {
-            if monit.kind == json::Kind::Object {
-                memory = json::object_get(body, monit, "memory")
-                    .and_then(|s| json::parse_f64(&body[s.start..s.end]).map(|v| v as u64))
-                    .unwrap_or(0);
-                cpu = json::object_get(body, monit, "cpu")
-                    .and_then(|s| json::parse_f64(&body[s.start..s.end]))
-                    .unwrap_or(0.0);
-            }
+        if let Some(monit) = json::object_get(body, item, "monit")
+            && monit.kind == json::Kind::Object
+        {
+            memory = json::object_get(body, monit, "memory")
+                .and_then(|s| span_u64(body, s))
+                .unwrap_or(0);
+            cpu = json::object_get(body, monit, "cpu")
+                .and_then(|s| span_f64(body, s))
+                .unwrap_or(0.0);
         }
 
         out.push(Pm2Process {
@@ -515,26 +454,28 @@ pub fn parse_pm2_list(body: &[u8]) -> io::Result<Vec<Pm2Process>> {
 }
 
 pub fn append_pm2_json(out: &mut String, p: &Pm2Process, host_mem: u64) {
+    use std::borrow::Cow;
     use std::fmt::Write;
 
-    let mut uptime_str = p.status.clone();
-    if p.status == "online" && p.pm_uptime > 0 {
-        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            let now_ms = now.as_millis() as u64;
-            if now_ms > p.pm_uptime {
-                let diff_secs = (now_ms - p.pm_uptime) / 1000;
-                let days = diff_secs / 86400;
-                let hours = (diff_secs % 86400) / 3600;
-                let mins = (diff_secs % 3600) / 60;
-                if days > 0 {
-                    uptime_str = format!("Up {} days", days);
-                } else if hours > 0 {
-                    uptime_str = format!("Up {} hours", hours);
-                } else if mins > 0 {
-                    uptime_str = format!("Up {} minutes", mins);
-                } else {
-                    uptime_str = format!("Up {} seconds", diff_secs % 60);
-                }
+    let mut uptime_str: Cow<'_, str> = Cow::Borrowed(&p.status);
+    if p.status == "online"
+        && p.pm_uptime > 0
+        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    {
+        let now_ms = now.as_millis() as u64;
+        if now_ms > p.pm_uptime {
+            let diff_secs = (now_ms - p.pm_uptime) / 1000;
+            let days = diff_secs / 86400;
+            let hours = (diff_secs % 86400) / 3600;
+            let mins = (diff_secs % 3600) / 60;
+            if days > 0 {
+                uptime_str = Cow::Owned(format!("Up {} days", days));
+            } else if hours > 0 {
+                uptime_str = Cow::Owned(format!("Up {} hours", hours));
+            } else if mins > 0 {
+                uptime_str = Cow::Owned(format!("Up {} minutes", mins));
+            } else {
+                uptime_str = Cow::Owned(format!("Up {} seconds", diff_secs % 60));
             }
         }
     }
@@ -547,7 +488,7 @@ pub fn append_pm2_json(out: &mut String, p: &Pm2Process, host_mem: u64) {
 
     let id_str = format!("{}", p.pid);
 
-    let _ = write!(
+    let Ok(()) = write!(
         out,
         r#"{{"ID":{},"Runtime":"pm2","Name":{},"Uptime":{},"CPUPerc":"{:.2}%","MemUsage":"{:.1}MiB / {:.1}MiB","MemPerc":"{:.2}%","NetIO":"N/A","BlockIO":"N/A","PIDs":1}}"#,
         json::quote_string(&id_str),
@@ -557,7 +498,9 @@ pub fn append_pm2_json(out: &mut String, p: &Pm2Process, host_mem: u64) {
         bytes_to_mib(p.memory),
         bytes_to_mib(host_mem),
         mem_perc,
-    );
+    ) else {
+        return;
+    };
 }
 
 #[cfg(test)]
@@ -598,7 +541,7 @@ mod tests {
 
     #[test]
     fn parses_real_daemon_head_with_nested_network() {
-        let body: &[u8] = br#"[{"Id":"aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44","Names":["/app"],"Image":"x","ImageID":"sha256:aaa","ImageManifestDescriptor":{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaa","size":1,"platform":{"architecture":"amd64","os":"linux"}},"Ports":[{"IP":"::","PrivatePort":8001,"PublicPort":8001,"Type":"tcp"}],"Labels":{"x":"y"},"State":"running","Status":"Up 11 days","HostConfig":{"NetworkMode":"d"},"Health":{"Status":"none","FailingStreak":0},"NetworkSettings":{"Networks":{"d":{"IPAMConfig":null,"Links":null,"Aliases":null,"DriverOpts":null,"GwPriority":0,"NetworkID":"n","EndpointID":"e","Gateway":"172.18.0.1","IPAddress":"172.18.0.2","MacAddress":"aa:bb:cc:dd:ee:ff","IPPrefixLen":16,"IPv6Gateway":"","GlobalIPv6Address":"","GlobalIPv6PrefixLen":0,"DNSNames":null}}},"Mounts":[]}]"#;
+        let body: &[u8] = br#"[{"Id":"aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44","Names":["/app"],"Image":"x","ImageID":"sha256:aaa","ImageManifestDescriptor":{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaa","size":1,"platform":{"architecture":"amd64","os":"linux"}},"Ports":[{"IP":"::","PrivatePort":8001,"PublicPort":8001,"Type":"tcp"}],"Labels":{"x":"y"},"State":"running","Status":"Up 11 days","HostConfig":{"NetworkMode":"d"},"Health":{"Status":"none","FailingStreak":0},"NetworkSettings":{"Networks":{"d":{"IPAMConfig":null,"Links":null,"Aliases":null,"DriverOpts":null,"GwPriority":0,"NetworkID":"n","EndpointID":"e","Gateway":"203.0.113.1","IPAddress":"203.0.113.2","MacAddress":"aa:bb:cc:dd:ee:ff","IPPrefixLen":16,"IPv6Gateway":"","GlobalIPv6Address":"","GlobalIPv6PrefixLen":0,"DNSNames":null}}},"Mounts":[]}]"#;
         let r = parse_container_list(body).unwrap();
         assert_eq!(r.len(), 1, "want 1, got {:?}", r);
         assert_eq!(
@@ -695,5 +638,18 @@ mod tests {
         assert!(out.contains(r#""Name":"app""#));
         assert!(out.contains(r#""Runtime":"pm2""#));
         assert!(out.contains(r#""CPUPerc":"1.50%""#));
+    }
+
+    #[test]
+    fn computes_real_docker_stats_snapshot() {
+        let body = br#"{"cpu_stats":{"cpu_usage":{"total_usage":250000000},"system_cpu_usage":10000000000,"online_cpus":2},"precpu_stats":{"cpu_usage":{"total_usage":150000000},"system_cpu_usage":8000000000},"memory_stats":{"usage":52428800,"limit":104857600,"stats":{"cache":10485760}},"pids_stats":{"current":7},"networks":{"eth0":{"rx_bytes":1024,"tx_bytes":2048}},"blkio_stats":{"io_service_bytes_recursive":[{"op":"Read","value":4096},{"op":"Write","value":8192}]}}"#;
+        let snap = compute(body).unwrap();
+        assert!((snap.cpu_perc - 10.0).abs() < 0.01);
+        assert_eq!(snap.mem_usage, 41943040);
+        assert_eq!(snap.net_rx, 1024);
+        assert_eq!(snap.net_tx, 2048);
+        assert_eq!(snap.block_read, 4096);
+        assert_eq!(snap.block_write, 8192);
+        assert_eq!(snap.pids, 7);
     }
 }

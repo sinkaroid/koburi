@@ -9,6 +9,18 @@
 //     the whole response into a single growing Vec.
 //   * musl static binary built with the release profile in Cargo.toml.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::undocumented_unsafe_blocks,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -51,10 +63,23 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(10))) {
+                    eprintln!("koburi: set_read_timeout: {e}");
+                }
+                if let Err(e) = s.set_write_timeout(Some(Duration::from_secs(10))) {
+                    eprintln!("koburi: set_write_timeout: {e}");
+                }
                 thread::spawn(move || {
-                    let _ = handle_conn(s);
+                    if let Err(e) = handle_conn(s)
+                        && !matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::UnexpectedEof
+                        )
+                    {
+                        eprintln!("koburi: conn: {e}");
+                    }
                 });
             }
             Err(e) => eprintln!("koburi: accept: {e}"),
@@ -70,7 +95,7 @@ fn handle_conn(stream: TcpStream) -> io::Result<()> {
     if br.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
-    let mut parts = request_line.trim_end().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
@@ -93,7 +118,10 @@ fn handle_conn(stream: TcpStream) -> io::Result<()> {
         let mut remaining = content_length;
         while remaining > 0 {
             let take = remaining.min(sink.len());
-            let _ = br.read_exact(&mut sink[..take]);
+            let buf = sink
+                .get_mut(..take)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sink bounds"))?;
+            br.read_exact(buf)?;
             remaining -= take;
         }
     }
@@ -104,19 +132,22 @@ fn handle_conn(stream: TcpStream) -> io::Result<()> {
     match (method, path) {
         ("GET", "/health") => write_json(&mut writer, 200, br#"{"ok":true}"#),
         ("GET", "/stats") => serve_stats(&mut writer, None),
-        (m, p) if m == "GET" && p.starts_with("/stats/") => {
-            let id = &p["/stats/".len()..];
-            if id.is_empty() || id.contains('/') || id.len() > 128 {
-                return write_json(&mut writer, 400, br#"{"error":"bad id"}"#);
-            }
-            serve_stats(&mut writer, Some(id))
-        }
         ("GET", "/") => {
             let body = format!(
                 r#"{{"version":{},"endpoints":["/health","/stats","/stats/{{id}}"]}}"#,
                 json::quote_string(env!("CARGO_PKG_VERSION"))
             );
             write_json(&mut writer, 200, body.as_bytes())
+        }
+        ("GET", p) => {
+            if let Some(id) = p.strip_prefix("/stats/") {
+                if id.is_empty() || id.contains('/') || id.len() > 128 {
+                    return write_json(&mut writer, 400, br#"{"error":"bad id"}"#);
+                }
+                serve_stats(&mut writer, Some(id))
+            } else {
+                write_json(&mut writer, 404, br#"{"error":"not found"}"#)
+            }
         }
         _ => write_json(&mut writer, 404, br#"{"error":"not found"}"#),
     }
@@ -204,8 +235,9 @@ fn serve_stats(writer: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
                 };
 
                 if let Some(err_span) = json::object_get(json_data, root, "error") {
-                    let err_msg = json::unquote(&json_data[err_span.start..err_span.end])
-                        .unwrap_or_else(|_| "unknown error".to_owned());
+                    let err_msg = json::span_bytes(json_data, err_span)
+                        .and_then(|b| json::unquote(b).ok())
+                        .unwrap_or_else(|| "unknown error".to_owned());
                     eprintln!("koburi: pm2 god daemon returned error: {}", err_msg);
                     continue;
                 }
@@ -238,7 +270,10 @@ fn serve_stats(writer: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
                     continue;
                 }
 
-                let list_slice = &json_data[list_span.start..list_span.end];
+                let Some(list_slice) = json::span_bytes(json_data, list_span) else {
+                    eprintln!("koburi: pm2 response list span out of bounds");
+                    continue;
+                };
 
                 let processes = match stats::parse_pm2_list(list_slice) {
                     Ok(v) => v,
@@ -298,10 +333,17 @@ fn serve_stats(writer: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
             }
 
             for (cid, name, status) in chosen {
-                let stats_path = match res.runtime {
-                    Runtime::Docker => format!("/containers/{cid}/stats?stream=false&one-shot=true"),
-                    Runtime::Podman => format!("/containers/{cid}/stats?stream=false"),
-                    Runtime::Pm2 => unreachable!(),
+                let Some((runtime_label, stats_path)) = (match res.runtime {
+                    Runtime::Docker => Some((
+                        "docker",
+                        format!("/containers/{cid}/stats?stream=false&one-shot=true"),
+                    )),
+                    Runtime::Podman => {
+                        Some(("podman", format!("/containers/{cid}/stats?stream=false")))
+                    }
+                    Runtime::Pm2 => None,
+                }) else {
+                    continue;
                 };
                 let body = match upstream_get(res, &stats_path) {
                     Ok(b) => b,
@@ -321,18 +363,7 @@ fn serve_stats(writer: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
                     out.push(',');
                 }
                 first = false;
-                stats::append_json(
-                    &mut out,
-                    &cid,
-                    &name,
-                    &status,
-                    match res.runtime {
-                        Runtime::Docker => "docker",
-                        Runtime::Podman => "podman",
-                        Runtime::Pm2 => unreachable!(),
-                    },
-                    &snap,
-                );
+                stats::append_json(&mut out, &cid, &name, &status, runtime_label, &snap);
             }
         }
         out.push(']');
@@ -347,10 +378,20 @@ fn serve_stats(writer: &mut TcpStream, id: Option<&str>) -> io::Result<()> {
 // ---------- upstream socket client ----------
 
 #[cfg(unix)]
+fn connect_upstream(res: &SocketResolution) -> io::Result<UnixStream> {
+    // Open per request, close on return. AGENTS.md rule 3.
+    let sock = UnixStream::connect(&res.path)?;
+    sock.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
+    sock.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
+    Ok(sock)
+}
+
+#[cfg(unix)]
 fn read_amp_message(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    const AMP_ARG_CAP: usize = 16 * 1024 * 1024;
     let mut header = [0u8; 1];
     stream.read_exact(&mut header)?;
-    let version_argc = header[0];
+    let [version_argc] = header;
     let argc = version_argc & 0x0f;
 
     let mut msg = Vec::new();
@@ -361,6 +402,12 @@ fn read_amp_message(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
         stream.read_exact(&mut len_bytes)?;
         msg.extend_from_slice(&len_bytes);
         let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > AMP_ARG_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "amp arg too large",
+            ));
+        }
 
         let mut arg_data = vec![0u8; len];
         stream.read_exact(&mut arg_data)?;
@@ -372,28 +419,20 @@ fn read_amp_message(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn upstream_send_recv(res: &SocketResolution, request: &[u8]) -> io::Result<Vec<u8>> {
-    // Open per request, close on return. AGENTS.md rule 3.
-    let mut sock = UnixStream::connect(&res.path)?;
-    sock.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
-    sock.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
-
+    let mut sock = connect_upstream(res)?;
     sock.write_all(request)?;
-    let _ = sock.flush();
+    sock.flush()?;
     read_amp_message(&mut sock)
 }
 
 #[cfg(unix)]
 fn upstream_get(res: &SocketResolution, path: &str) -> io::Result<Vec<u8>> {
-    // Open per request, close on return. AGENTS.md rule 3.
-    let mut sock = UnixStream::connect(&res.path)?;
-    sock.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
-    sock.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
-
+    let mut sock = connect_upstream(res)?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     );
     sock.write_all(req.as_bytes())?;
-    let _ = sock.flush();
+    sock.flush()?;
 
     // Read the response. Headers are short; we do bounded reads and stop
     // accumulating after the body. We do NOT read_to_string the whole thing.
@@ -416,7 +455,10 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
             // EOF before headers complete; return what we have.
             return Ok(buf);
         }
-        buf.extend_from_slice(&tmp[..n]);
+        let chunk = tmp
+            .get(..n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "read bounds"))?;
+        buf.extend_from_slice(chunk);
         if let Some(idx) = find_double_crlf(&buf) {
             header_end = idx + 4;
             break;
@@ -427,7 +469,10 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
     }
 
     // Parse Content-Length if present; otherwise read until EOF.
-    let headers = std::str::from_utf8(&buf[..header_end])
+    let header_bytes = buf
+        .get(..header_end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header bounds"))?;
+    let headers = std::str::from_utf8(header_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "headers not utf-8"))?;
     let content_length = header_content_length(headers);
     let transfer_chunked = header_has(headers, "transfer-encoding", "chunked");
@@ -448,11 +493,17 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
                             "chunked: eof before size",
                         ));
                     }
-                    buf.extend_from_slice(&tmp[..n]);
+                    let chunk = tmp.get(..n).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "read bounds")
+                    })?;
+                    buf.extend_from_slice(chunk);
                     continue;
                 }
             };
-            let size_line = std::str::from_utf8(&buf[cursor..line_end])
+            let size_bytes = buf
+                .get(cursor..line_end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size bounds"))?;
+            let size_line = std::str::from_utf8(size_bytes)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size utf8"))?;
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             let chunk_size = usize::from_str_radix(size_hex, 16)
@@ -461,7 +512,13 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
             if chunk_size == 0 {
                 break;
             }
-            while buf.len() < cursor + chunk_size + 2 {
+            let chunk_end = cursor
+                .checked_add(chunk_size)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+            let next_cursor = chunk_end
+                .checked_add(2)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+            while buf.len() < next_cursor {
                 let n = sock.read(&mut tmp)?;
                 if n == 0 {
                     return Err(io::Error::new(
@@ -469,31 +526,47 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
                         "chunked: eof in chunk",
                     ));
                 }
-                buf.extend_from_slice(&tmp[..n]);
+                let chunk = tmp
+                    .get(..n)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "read bounds"))?;
+                buf.extend_from_slice(chunk);
             }
-            if body.len() + chunk_size > BODY_CAP {
+            let new_len = body
+                .len()
+                .checked_add(chunk_size)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "body too large"))?;
+            if new_len > BODY_CAP {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
             }
-            body.extend_from_slice(&buf[cursor..cursor + chunk_size]);
-            cursor += chunk_size + 2; // skip chunk data + CRLF
+            let chunk_data = buf
+                .get(cursor..chunk_end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk bounds"))?;
+            body.extend_from_slice(chunk_data);
+            cursor = next_cursor; // skip chunk data + CRLF
         }
         Ok(body)
     } else if let Some(cl) = content_length {
+        let target_len = body_start
+            .checked_add(cl)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "content-length overflow"))?;
         // Ensure the full body is in the buffer (bounded by cl).
-        while buf.len() - body_start < cl {
+        while buf.len() < target_len {
             let n = sock.read(&mut tmp)?;
             if n == 0 {
                 break;
             }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.len() > body_start + cl {
+            let chunk = tmp
+                .get(..n)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "read bounds"))?;
+            buf.extend_from_slice(chunk);
+            if buf.len() > target_len {
                 // truncate overshoot to keep the buffer tight
-                buf.truncate(body_start + cl);
+                buf.truncate(target_len);
                 break;
             }
         }
         // Return only the body slice.
-        let len = (body_start + cl).min(buf.len());
+        let len = target_len.min(buf.len());
         Ok(buf.drain(body_start..len).collect())
     } else {
         // No Content-Length (Connection: close). Read until EOF, but cap.
@@ -503,7 +576,10 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
             if n == 0 {
                 break;
             }
-            buf.extend_from_slice(&tmp[..n]);
+            let chunk = tmp
+                .get(..n)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "read bounds"))?;
+            buf.extend_from_slice(chunk);
         }
         Ok(buf.split_off(body_start))
     }
@@ -511,40 +587,23 @@ fn read_http_response<R: Read>(sock: &mut R) -> io::Result<Vec<u8>> {
 
 #[cfg(any(unix, test))]
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 4 {
-        return None;
-    }
-    for i in 0..=buf.len() - 4 {
-        if &buf[i..i + 4] == b"\r\n\r\n" {
-            return Some(i);
-        }
-    }
-    None
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 #[cfg(any(unix, test))]
 fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
-    if from >= buf.len() {
-        return None;
-    }
-    let mut i = from;
-    while i + 1 < buf.len() {
-        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    buf.get(from..)?
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|pos| from + pos)
 }
 
 #[cfg(any(unix, test))]
 fn header_content_length(headers: &str) -> Option<usize> {
     for line in headers.split("\r\n").skip(1) {
-        let mut it = line.splitn(2, ':');
-        let name = it.next()?.trim();
-        let value = it.next()?.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            return value.parse().ok();
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().ok();
         }
     }
     None
@@ -553,11 +612,11 @@ fn header_content_length(headers: &str) -> Option<usize> {
 #[cfg(any(unix, test))]
 fn header_has(headers: &str, name: &str, expected_value: &str) -> bool {
     for line in headers.split("\r\n").skip(1) {
-        let mut it = line.splitn(2, ':');
-        let n = it.next().unwrap_or("").trim();
-        let v = it.next().unwrap_or("").trim();
-        if n.eq_ignore_ascii_case(name) {
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case(name)
+        {
             return v
+                .trim()
                 .split(',')
                 .any(|p| p.trim().eq_ignore_ascii_case(expected_value));
         }
