@@ -93,8 +93,52 @@ panic = "abort"
 strip = true
 ```
 
+## Strict Anti-Slop & Compiler Lint Discipline
+
+Refer to `.agents/skills/rust-shapeshift/resources/anti_slop_architecture_and_lint_discipline.md` for full rationale. Because `koburi` is strictly stdlib-only (Rule 5), apply these invariants using `std` primitives without adding external crates:
+
+1. **Crate-root 6-lint lock (`src/main.rs`).**
+   Enforce at the top of `src/main.rs` (and any auxiliary `src/bin/*.rs`):
+   ```rust
+   #![cfg_attr(
+       not(test),
+       deny(
+           clippy::unwrap_used,
+           clippy::expect_used,
+           clippy::panic,
+           clippy::undocumented_unsafe_blocks,
+           clippy::indexing_slicing,
+           clippy::string_slice
+       )
+   )]
+   ```
+   Do not scatter `#[allow(...)]` suppressions in runtime code to silence Clippy (exceptions only on a verified hot inner byte loop with an explicit bounds-proof comment, never to dodge panic or bounds checks). Keeping `not(test)` at the crate root keeps `#[cfg(test)]` assertions clean without `#[allow]` boilerplate.
+
+2. **Zero `panic!()` bypasses.**
+   Never dodge `unwrap_used`/`expect_used` via `match ... { Err(e) => panic!("{e}") }`, `unreachable!()` on untrusted socket/HTTP inputs, or runtime `assert!()`. Startup bind failures in `main()` must log cleanly via `eprintln!` and exit with `process::exit(1)`; request handlers and parsers must never panic.
+
+3. **Checked indexing & UTF-8 boundary-safe slicing.**
+   Never use unchecked indexing (`slice[i]`, `buf[..n]`, `vec[idx]`) or unchecked byte-range string slicing (`&s[a..b]`) on dynamic inputs (HTTP paths, container IDs/names, JSON spans). Prefer `.get()`, `.get_mut()`, `.first()`, `.split_once()`, `.starts_with()`, and UTF-8 boundary-safe helpers (`floor_char_boundary` / `ceil_char_boundary` / `.chars().take(...)`).
+
+4. **Typed domain structs over dynamic erasure.**
+   Keep hand-rolled parsers (`src/json.rs`, `src/stats.rs`) extracting directly into typed Rust structs (e.g., `Snapshot`) from bounded buffers. Never introduce catch-all `HashMap<String, String>` bags or dynamic JSON tree allocations.
+
+5. **Borrow & move discipline (no `.clone()` spam).**
+   Prefer borrowing (`&str`, `&[u8]`) across parsing and formatting helpers, and move owned fields instead of cloning inside loops or response assembly.
+
+6. **Confined `unsafe` & mandatory `// SAFETY:` invariants.**
+   Avoid `unsafe` wherever `std` suffices. Any unavoidable OS/C FFI `unsafe` block must be strictly confined and preceded immediately by a `// SAFETY:` comment proving every precondition.
+
+7. **Error hygiene & shallow DRY helpers.**
+   Never swallow critical socket, HTTP, or upstream parse errors with silent `let _ = ...` (reserve `let _ =` strictly for intentionally best-effort operations such as socket timeouts or connection teardown). Propagate `io::Result` and return plain JSON `{"error": "..."}` responses. Extract flat shared helpers across Docker/Podman/PM2 paths instead of duplicating blocks, without adding trait-object or middleware bloat.
+
+8. **Real-world fixtures & uncached verification.**
+   Unit tests in `#[cfg(test)]` must use compact, trimmed authentic Docker/Podman/PM2 payloads (never synthetic placeholder mocks; sanitize any real hostnames, credentials, or IPs to `example.com` and `203.0.113.0/24`). Always exercise uncached live `/stats` and `/stats/{id}` endpoints alongside unit tests before certifying steady-state RSS or schema stability.
+
 ## Verifying compliance before merging any change
 
+- `cargo clippy --all-targets -- -D warnings` → must pass with zero warnings and zero runtime `#[allow(...)]` suppressions.
+- `cargo test` → must pass all unit/fixture tests.
 - `ldd target/.../release/<bin>` → must say "not a dynamic executable".
 - `cat Cargo.toml` → `[dependencies]` section must be empty or absent.
 - Idle RSS check: start the binary, hit it with zero requests for 30s,
@@ -109,6 +153,6 @@ strip = true
   being pleasant to extend — don't add trait objects, generic handler
   registries, or middleware layers "for future endpoints." Add
   endpoints by adding a match arm.
-- Errors: return a plain JSON `{"error": "..."}" with an appropriate
+- Errors: return a plain JSON `{"error": "..."}` with an appropriate
   HTTP status, don't panic on malformed upstream responses (a
   container being removed mid-request is expected, not exceptional).
